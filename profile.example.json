@@ -1,0 +1,18 @@
+{
+  "displayName": "Local Avatar",
+  "defaultLanguage": "en",
+  "preferredAutoSend": false,
+  "theme": {
+    "accent": "#8ed4ff",
+    "background": "#101820"
+  },
+  "materials": {
+    "skin": "#b2bec9",
+    "lips": "#89949f",
+    "irises": "#366480"
+  },
+  "voices": {
+    "en": null,
+    "fr": null
+  }
+}

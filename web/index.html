@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Local Avatar Companion</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="wave" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4"/></symbol>
+    <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5zM9 12l2 2 4-5"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+  </svg>
+  <header>
+    <span class="logo"><svg><use href="#wave"/></svg></span>
+    <h1 id="displayName">Local Avatar</h1>
+    <span class="badge" id="mode">Connecting…</span>
+  </header>
+  <main>
+    <section class="portrait" id="portrait" aria-label="Synthetic 3D avatar">
+      <div class="orbit"></div>
+      <canvas id="head" aria-hidden="true"></canvas>
+      <p id="visual" role="status">Loading 3D portrait…</p>
+      <div class="caption"><div class="meter" aria-hidden="true"></div>
+        <strong id="state" role="status">Starting</strong>
+      </div>
+    </section>
+    <section class="panel" aria-labelledby="title">
+      <div class="bar">
+        <h2 id="title">Conversation</h2>
+        <button id="clear" class="quiet">Clear</button>
+      </div>
+      <div id="thread" role="log" aria-label="Messages" tabindex="0"></div>
+      <p id="notice" role="alert"></p>
+      <form>
+        <div class="entry">
+          <textarea id="input" rows="2" maxlength="600" placeholder="Type a message…" aria-label="Message" spellcheck="false" autocomplete="off" autocorrect="off"></textarea>
+          <button id="send" disabled aria-label="Send message" title="Send message"><svg><use href="#arrow"/></svg></button>
+        </div>
+      </form>
+      <div class="tools">
+        <label><span id="languageLabel">Language</span><select id="lang"><option value="en">English</option><option value="fr">Français</option></select></label>
+        <button id="testVoice" disabled>Test voice</button>
+        <label class="read"><input id="voice" type="checkbox" autocomplete="off"><span id="voiceLabel">Voice replies</span></label>
+        <label class="read" id="autoOption" hidden><input id="autoSend" type="checkbox" autocomplete="off"><span id="autoLabel">Auto-send transcript to model</span></label>
+      </div>
+      <div class="controls">
+        <button id="talk" disabled aria-describedby="hint"><svg><use href="#mic"/></svg><span>Push to talk</span></button>
+        <button id="stop" disabled><i></i><span id="stopLabel">Stop</span></button>
+      </div>
+      <div class="hint"><span id="micState">Mic off</span><meter id="micLevel" min="0" max="1" value="0" aria-label="Microphone level" hidden></meter><span id="hint">Press once to start, again to finish · 15s max</span></div>
+    </section>
+  </main>
+  <footer><svg><use href="#shield"/></svg><span id="privacy">Local Avatar Companion · No tools or conversation memory</span></footer>
+</body>
+</html>

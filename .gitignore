@@ -1,0 +1,40 @@
+# Source release. New files (including all local settings and runtime data)
+# stay private until individually reviewed and added to this list.
+*
+!/.gitignore
+!/README.md
+!/bootstrap.py
+!/export_head.py
+!/profile.example.json
+!/runtime.example.json
+!/server.py
+!/smoke.py
+!/start.sh
+!/test_bootstrap.py
+!/test_local.py
+!/test_ui.mjs
+!/verify.py
+!/macos/
+!/macos/Info.plist
+!/macos/main.swift
+!/macos/build.py
+!/web/
+!/web/app.js
+!/web/avatar.js
+!/web/index.html
+!/web/style.css
+
+# Never add machine-local settings, downloads or generated output.
+/profile.json
+/runtime.json
+/PRIVATE-INTEGRATION*
+/dist/
+/PRIVATE-NATIVE*
+.env*
+/models/
+/vendor/
+/web/head.bin
+/web/head.json
+/.speech-*/
+/evidence/
+/PRIVATE-PUBLICATION*
