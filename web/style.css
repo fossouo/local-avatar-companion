@@ -37,7 +37,8 @@ button:focus-visible,select:focus-visible,input:focus-visible,#thread:focus-visi
 #thread{flex:1;overflow:auto;scrollbar-width:thin;padding:8px 4px 15px 0;overflow-wrap:anywhere;white-space:pre-wrap}
 .message{margin-top:16px;max-width:92%;width:fit-content}
 .message b{display:block;color:var(--accent);font-size:13px;margin:0 2px 6px}
-.message p{border-radius:4px 18px 18px;background:#253342;padding:13px 17px;font-size:15px;line-height:1.55}
+.message p{border-radius:4px 18px 18px;background:#253342;padding:13px 17px;font-size:15px;line-height:1.55;white-space:pre-wrap}
+.message small{display:block;margin:5px 6px 0;font-size:12px;opacity:.75}
 .you{margin-left:auto}
 .you b{text-align:right;color:var(--accent)}
 .you p{background:#283d4e;border-radius:18px 4px 18px 18px}

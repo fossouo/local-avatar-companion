@@ -405,5 +405,198 @@ class Assets(Fixture):
             self.assertEqual(completed,[s.FFMPEG,str(s.WHISPER)])
 
 
+def sse(*events, end=b'data: [DONE]\n\n'):
+    return b''.join(b'data: '+json.dumps(e, ensure_ascii=False).encode()+b'\n\n' for e in events)+end
+
+
+def piece(text=None, reason=None, **delta):
+    if text is not None:
+        delta['content'] = text
+    return {'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
+
+
+class Streaming(Fixture):
+    """Incremental replies over in-memory sockets only: no port, no model, no network."""
+
+    def model(self, body, status=200):
+        # A fake OpenAI-compatible backend answering once with the given SSE body.
+        sock = Socket(f'HTTP/1.1 {status} Test\r\nContent-Type: text/event-stream\r\n\r\n'.encode()+body)
+        sock.closed = 0
+        for item in (patch.object(client.HTTPConnection, 'connect', lambda c: setattr(c, 'sock', sock)),
+                     patch.object(Socket, 'close', lambda x: setattr(x, 'closed', getattr(x, 'closed', 0)+1),
+                                  create=True)):
+            item.start()
+            self.addCleanup(item.stop)
+        return sock, s.validate_backend('http://127.0.0.1:1234/v1', 'fixture')
+
+    def ask(self, doc, runtime=None):
+        code, out = request('/chat', json.dumps(doc).encode(), runtime=runtime)
+        return code, [json.loads(line) for line in out.splitlines()]
+
+    def test_demo_stream_is_incremental(self):
+        with patch.object(client.HTTPConnection, 'connect', side_effect=AssertionError):
+            code, lines = self.ask({'text': 'hello', 'stream': True})
+        self.assertEqual(code, 200)
+        self.assertGreater(len(lines), 3)
+        self.assertIn('delta', lines[0])
+        self.assertEqual(''.join(l['delta'] for l in lines[:-1]), 'Offline demo. Your message — hello')
+        self.assertEqual(lines[-1], {'done': True, 'truncated': False})
+        # The plain JSON reply is unchanged for callers that do not ask for a stream.
+        self.assertIn('demo', json.loads(request('/chat', b'{"text":"hello"}')[1])['text'])
+
+    def test_deltas_utf8_and_sse_noise(self):
+        body = (b': keep-alive\n\nevent: message\n' + sse(piece(role='assistant'), piece('Bon'), piece('jour \u00e9t\u00e9'.encode().decode()),
+                {'choices': []}, piece(' \U0001f600'), piece(reason='stop')))
+        sock, runtime = self.model(body)
+        with patch.dict(os.environ, AVATAR_LLM_KEY='fixture'):
+            code, lines = self.ask({'text': 'hi', 'stream': True}, runtime)
+        self.assertEqual(code, 200)
+        self.assertEqual([l.get('delta') for l in lines[:-1]], ['Bon', 'jour \u00e9t\u00e9', ' \U0001f600'])
+        self.assertEqual(lines[-1], {'done': True, 'truncated': False})
+        self.assertIn(b'Authorization: Bearer fixture', sock.out)
+        self.assertEqual(sock.out.count(b'POST '), 1)
+        self.assertTrue(sock.out.startswith(b'POST /v1/chat/completions HTTP/1.1'))
+        sent = json.loads(bytes(sock.out).split(b'\r\n\r\n')[1])
+        self.assertIs(sent['stream'], True)
+        self.assertNotIn('tools', sent)
+        self.assertEqual([m['role'] for m in sent['messages']], ['system', 'user'])
+        self.assertEqual(sock.closed, 1)
+
+    def test_history_is_bounded_and_never_kept(self):
+        turns = [{'role': 'user', 'content': 'My colour is teal.'}, {'role': 'assistant', 'content': 'Noted.'}]
+        sock, runtime = self.model(sse(piece('Teal.'), piece(reason='stop')))
+        code, lines = self.ask({'text': 'Which colour?', 'stream': True, 'history': turns}, runtime)
+        self.assertEqual(code, 200)
+        sent = json.loads(bytes(sock.out).split(b'\r\n\r\n')[1])
+        self.assertEqual(sent['messages'][1:], turns+[{'role': 'user', 'content': 'Which colour?'}])
+        # The next request without history shows the server remembered nothing.
+        sock, runtime = self.model(sse(piece('Unknown.'), piece(reason='stop')))
+        self.ask({'text': 'Which colour?', 'stream': True}, runtime)
+        sent = json.loads(bytes(sock.out).split(b'\r\n\r\n')[1])
+        self.assertEqual([m['role'] for m in sent['messages']], ['system', 'user'])
+        self.assertNotIn(b'teal', bytes(sock.out))
+        user, reply = turns
+        bad = [[user], [reply, user], [user, dict(reply, role='system')], [user, dict(reply, role='tool')],
+               [user, dict(reply, name='x')], [user, dict(reply, content=5)], [user, dict(reply, content=' ')],
+               [dict(user, content='x'*601), reply], [user, dict(reply, content='x'*(s.REPLY_LIMIT+1))],
+               turns*4, 'text', {'role': 'user'}]
+        with patch.object(client.HTTPConnection, 'connect', side_effect=AssertionError):
+            for history in bad:
+                self.assertEqual(self.ask({'text': 'hi', 'stream': True, 'history': history}, runtime)[0], 400, history)
+            self.assertEqual(self.ask({'text': 'hi', 'stream': True, 'tools': []}, runtime)[0], 400)
+            self.assertEqual(self.ask({'text': 'hi', 'stream': 1}, None)[0], 200)
+        self.assertEqual(len(turns*3), s.HISTORY_LIMIT)
+
+    def test_failure_before_text_is_a_plain_error(self):
+        for body, status in ((sse(piece('never shown')), 500), (b'', 200), (b'data: {broken\n\n', 200),
+                             (sse(piece(' '), end=b''), 200), (sse(piece(5), piece(reason='stop')), 200),
+                             (b'data: '+b'x'*(s.LINE_LIMIT+1)+b'\n\n', 200)):
+            sock, runtime = self.model(body, status)
+            code, lines = self.ask({'text': 'hi', 'stream': True}, runtime)
+            self.assertEqual(code, 502, body[:40])
+            self.assertEqual(lines, [{'error': 'Loopback model unavailable. No fallback sent.'}])
+            self.assertEqual(sock.closed, 1)
+        self.assertTrue(s.BUSY.acquire(False))
+        s.BUSY.release()
+
+    def test_blank_reply_is_not_a_reply(self):
+        # A reply with no visible text is refused before anything is sent to the page, so it can
+        # neither be shown as a finished turn nor come back later as an invalid history entry.
+        for body in (sse(piece(reason='stop')), sse(piece(' '), piece('\n\t'), piece(reason='stop')),
+                     sse(piece(''), piece('  ', reason='length'))):
+            sock, runtime = self.model(body)
+            code, lines = self.ask({'text': 'hi', 'stream': True}, runtime)
+            self.assertEqual(code, 502, body[:60])
+            self.assertEqual(lines, [{'error': 'Loopback model returned no text. No fallback sent.'}])
+            self.assertEqual(sock.closed, 1)
+        # Leading blank text is kept once real text follows.
+        sock, runtime = self.model(sse(piece(' '), piece('\n'), piece('Hi'), piece(reason='stop')))
+        self.assertEqual(self.ask({'text': 'hi', 'stream': True}, runtime)[1],
+                         [{'delta': ' \nHi'}, {'done': True, 'truncated': False}])
+        with patch.object(s, 'REPLY_LIMIT', 6):
+            sock, runtime = self.model(sse(piece(' '*4), piece(' '*4), piece('never'), piece(reason='stop')))
+            code, lines = self.ask({'text': 'hi', 'stream': True}, runtime)
+        self.assertEqual((code, lines), (502, [{'error': 'Loopback model returned no text. No fallback sent.'}]))
+        self.assertTrue(s.BUSY.acquire(False))
+        s.BUSY.release()
+
+    def test_failure_after_text_is_marked_incomplete(self):
+        cut = {'error': 'Loopback model stream interrupted. Reply incomplete.', 'incomplete': True}
+        for body in (sse(piece('Half an'), end=b''), sse(piece('Half an')), sse(piece('Half an'), end=b'data: {broken\n\n'),
+                     sse(piece('Half an'), end=b'data: '+b'x'*(s.LINE_LIMIT+1)+b'\n\n')):
+            sock, runtime = self.model(body)
+            code, lines = self.ask({'text': 'hi', 'stream': True}, runtime)
+            self.assertEqual(code, 200)
+            self.assertEqual(lines, [{'delta': 'Half an'}, cut])
+            self.assertEqual(sock.closed, 1)
+        with patch.object(s, 'STREAM_LIMIT', 120):
+            sock, runtime = self.model(sse(piece('a'), piece('b'), piece('c'), piece(reason='stop')))
+            lines = self.ask({'text': 'hi', 'stream': True}, runtime)[1]
+        self.assertEqual(lines[-1], cut)
+        self.assertNotIn({'done': True, 'truncated': False}, lines)
+
+    def test_truncation_is_explicit(self):
+        # The end says why: the model's own length limit, this server's limit, or anything else.
+        # Only the fixed words below leave the server, never the model's own wording.
+        for given, told in (('length', 'length'), ('content_filter', 'other'), ('tool_calls', 'other'),
+                            ('<b>', 'other'), ('', 'other')):
+            sock, runtime = self.model(sse(piece('Long'), piece(reason=given)))
+            self.assertEqual(self.ask({'text': 'hi', 'stream': True}, runtime)[1][-1],
+                             {'done': True, 'truncated': True, 'reason': told}, given)
+        sock, runtime = self.model(sse(piece('Long', reason='length'), piece(reason='stop')))
+        self.assertEqual(self.ask({'text': 'hi', 'stream': True}, runtime)[1][-1],
+                         {'done': True, 'truncated': True, 'reason': 'length'})
+        with patch.object(s, 'REPLY_LIMIT', 6):
+            sock, runtime = self.model(sse(piece('abcd'), piece('efgh'), piece('never'), piece(reason='stop')))
+            lines = self.ask({'text': 'hi', 'stream': True}, runtime)[1]
+        self.assertEqual(lines, [{'delta': 'abcd'}, {'delta': 'ef'}, {'done': True, 'truncated': True, 'reason': 'limit'}])
+        # Text after the model's own finish is never forwarded.
+        sock, runtime = self.model(sse(piece('ok', reason='stop'), piece('late')))
+        self.assertEqual(self.ask({'text': 'hi', 'stream': True}, runtime)[1],
+                         [{'delta': 'ok'}, {'done': True, 'truncated': False}])
+
+    def test_stop_ends_generation_at_once(self):
+        produced, closed = [], []
+
+        def events(*args):
+            try:
+                for word in ('one', 'two', 'three', 'four'):
+                    produced.append(word)
+                    yield 'delta', word
+                yield 'done', False
+            finally:
+                closed.append(True)
+
+        class Gone(Socket):
+            def sendall(self, value):
+                if b'"two"' in value:
+                    raise BrokenPipeError
+                super().sendall(value)
+        body = b'{"text":"hi","stream":true}'
+        sock = Gone((f'POST /chat HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nOrigin: http://127.0.0.1:8765\r\n'
+                     f'Content-Length: {len(body)}\r\nContent-Type: application/json\r\nX-Language: en\r\n'
+                     f'X-Avatar-Token: {s.TOKEN}\r\n\r\n').encode()+body)
+        with patch.object(s, 'chat_stream', events):
+            s.Handler(sock, ('127.0.0.1', 12345), SimpleNamespace(
+                server_port=8765, profile=s.DEFAULT, runtime_model=None, speech=(s.WHISPER, s.MODEL)))
+        self.assertEqual(produced, ['one', 'two'])
+        self.assertEqual(closed, [True])
+        self.assertIn(b'"one"', sock.out)
+        self.assertNotIn(b'three', sock.out)
+        self.assertNotIn(b'error', sock.out)
+        self.assertTrue(s.BUSY.acquire(False))
+        s.BUSY.release()
+
+    def test_one_generation_and_one_synthesis(self):
+        with patch.object(s, 'synthesize', return_value=b'RIFF'):
+            with s.job():
+                self.assertEqual(request('/chat', b'{"text":"hi","stream":true}')[0], 429)
+                self.assertEqual(request('/stt', b'a', mime='audio/mp4')[0], 429)
+                self.assertEqual(request('/tts', b'{"text":"One sentence."}'), (200, b'RIFF'))
+            with s.job(s.VOICE):
+                self.assertEqual(request('/tts', b'{"text":"One sentence."}')[0], 429)
+                self.assertEqual(request('/chat', b'{"text":"hi","stream":true}')[0], 200)
+
+
 if __name__ == '__main__':
     unittest.main()
