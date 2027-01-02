@@ -18,6 +18,8 @@
 !/macos/Info.plist
 !/macos/main.swift
 !/macos/build.py
+!/macos/test_webkit.py
+!/macos/test_webkit.swift
 !/web/
 !/web/app.js
 !/web/avatar.js

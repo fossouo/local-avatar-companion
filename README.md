@@ -287,6 +287,17 @@ Microphone permission is denied throughout this smoke test.
 "dist/Local Avatar Companion.app/Contents/MacOS/LocalAvatar" --smoke-test
 ```
 
+For a non-disruptive text and streaming integration check, run
+`python3 -IB macos/test_webkit.py` from a source-only checkout on a Mac
+with Xcode / Swift 6 and an active desktop session. It compiles a detached
+WKWebView harness with nonpersistent storage and denied media permissions
+(no window or activation) and runs the actual page and server against a
+synthetic model on an ephemeral loopback port. It checks a delta arriving
+before completion, truncated/interrupt/empty notices, completed-turn
+context and Clear. No profile, live model, microphone, audio playback or
+3D assets are used. It is not a substitute for the native app launch
+smoke test or the real speech tests.
+
 With Node.js 22+ on PATH, run `./start.sh --self-test` from a source-only
 checkout. This exercises in-memory HTTP, mock model and media requests,
 profile and runtime validation, synthetic PCM levels, bootstrap fixtures and
