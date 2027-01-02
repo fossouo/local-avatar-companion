@@ -30,7 +30,7 @@ def run():
     os.environ.clear()
     os.environ['PATH'] = path
     restrict_tests(args.full)
-    suites = ['test_bootstrap', 'test_local.Offline']
+    suites = ['test_bootstrap', 'test_local.Offline', 'test_local.Streaming']
     if args.full:
         suites.append('test_local.Assets')
     tests = unittest.defaultTestLoader.loadTestsFromNames(suites)
@@ -38,11 +38,24 @@ def run():
     cmd = ['node', '--experimental-vm-modules', 'test_ui.mjs']
     if args.full:
         cmd.append('--full')
-    demo = subprocess.run(cmd, timeout=20)
-    model = subprocess.run([*cmd, '--model-fixture'], timeout=20)
-    preferred = subprocess.run([*cmd, '--model-fixture', '--preferred'], timeout=20)
-    passed = (result.wasSuccessful() and not result.skipped
-              and demo.returncode == model.returncode == preferred.returncode == 0)
+    # Keep every named source-only UI regression in the default verification.
+    # Each invocation uses the simulated DOM and media, not an actual model.
+    scenarios = [
+        (), ("--model-fixture",), ("--model-fixture", "--preferred"),
+        ("--model-fixture", "--init-fail"),
+        ("--model-fixture", "--preferred", "--init-fail"),
+        ("--model-fixture", "--config-error"),
+        ("--model-fixture", "--preferred", "--config-error"),
+        ("--auto-cancel",), ("--model-fixture", "--auto-cancel"),
+        ("--start-hint",), ("--notice-lang",), ("--slow-start",),
+        ("--model-fixture", "--manual-transcript"), ("--body-timeout",),
+        ("--model-fixture", "--enter-repeat"), ("--late-grant",),
+        ("--recorder-ended",), ("--no-onstop",), ("--status-503",),
+        ("--busy-hint",), ("--inactive-end",), ("--stream",), ("--stream-voice",),
+    ]
+    outcomes = [subprocess.run([*cmd, *scenario], timeout=20).returncode
+                for scenario in scenarios]
+    passed = result.wasSuccessful() and not result.skipped and all(rc == 0 for rc in outcomes)
     return 0 if passed else 1
 
 

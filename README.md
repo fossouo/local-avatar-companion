@@ -3,7 +3,10 @@
 A local English/French text demo with an optional 3D head, push-to-talk input
 and spoken replies. The offline demo echoes the first 160 characters of each
 message. A separately configured local model can answer instead. The app
-has no tools, conversation memory, telemetry, camera use or always-on mic.
+has no tools, stored conversation memory, telemetry, camera use or
+always-on mic. Replies appear as they are generated and are spoken sentence
+by sentence. Up to three completed turns of the open session are kept in
+the page's memory only.
 
 ## Run the native Mac app
 
@@ -166,9 +169,79 @@ to the selected backend. There is no key field or dotenv loader.
 
 A private LAN model requires explicit opt-in. This sends messages off
 the machine. Use a trusted server and HTTPS to protect text and credentials in transit. Each request
-sends a fixed system instruction and the current message only. The server
+sends a fixed system instruction, the current message and at most three
+completed turns of the open session. The server
 does not follow model redirects, execute tool calls or retry elsewhere.
 The model service controls its own retention.
+
+## Streamed replies and session context
+
+- The page posts `{"text", "stream": true, "history"}` to `/chat`. The reply
+  is `application/x-ndjson`, one JSON object per line: `{"delta": "…"}` as
+  text is generated, then `{"done": true, "truncated": false}`. After a
+  failure the last line is `{"error": "…", "incomplete": true}`. A body that
+  ends without `done` is incomplete. A failure before any text is an ordinary
+  JSON error status. Without `"stream": true`, `/chat` answers with one JSON
+  object as before.
+- With a configured model the server requests `stream: true` and reads its
+  server-sent events: at most 8 KiB per line, 256 KiB in all, 1,200 reply
+  characters and 26 seconds. A reply that did not end normally ends with
+  `"truncated": true` and a `"reason"`: `length` for the model's length
+  limit, `limit` for the 1,200-character limit, `other` for any other early
+  end reported by the model. These are fixed words; the model's own wording
+  is never forwarded. The page labels each case and does not keep the turn.
+  A reply with no visible text is refused before anything is sent to the
+  page (`… model returned no text. No fallback sent.`). A stream that
+  ends without the model's finish marker is an error. Nothing is retried and
+  no other reply is substituted.
+- **Stop** aborts the request, discards any later text, stops playback and
+  cancels pending speech. The partial reply stays visible, marked
+  **Incomplete**. The server stops reading the model and closes that
+  connection when its next write to the page fails.
+- Session context lives in the page only: at most three completed turns,
+  5,000 bytes, fixed `user` and `assistant` roles. Only replies the model
+  finished by itself are kept: stopped, failed, cut, early-ended and blank
+  replies are not. **Clear** and leaving the page forget the context, the
+  visible conversation and the draft; a page restored from the browser's
+  back/forward cache is cleared again and sends nothing. The server
+  validates the history on each request (at most six alternating messages,
+  600 and 1,200 characters) and stores none of it.
+- With **Voice replies** on, each sentence is synthesised as soon as it is
+  complete and played in order, one request and one playback at a time.
+  Segments are at most 160 characters. Audio is not streamed: each segment is
+  a whole local synthesis. Turning voice off during a reply silences it,
+  cancels the pending synthesis request without any notice, and the text
+  continues. If synthesis fails or exceeds 32 seconds while voice is on,
+  voice stops for that reply, a notice says so and the text continues.
+- Speech synthesis has its own slot so it can run during generation: at most
+  one generation or recognition job and one synthesis job at a time.
+- The microphone stays push-to-talk. Speaking over a reply (duplex) is not
+  implemented.
+
+## Actions (not implemented)
+
+The assistant cannot act: there are no tools, shell commands, device
+commands or access to other applications' data. If actions are added later,
+the intended shape is a typed interface, not free text:
+
+- a fixed list of named actions, each with a typed argument schema and a
+  declared effect (`read` or `change`); anything else is rejected;
+- the model may only *propose* an action; the page shows the exact action
+  and arguments, and nothing runs without the user's approval of that
+  proposal, one approval per action;
+- each run returns a proof record (action, arguments, time, result or error)
+  shown in the conversation, so a claim that something was done can be checked.
+
+Illustrative message shapes, invented for this note and handled by no code:
+
+```json
+{"action": {"id": "a1", "name": "demo.set_lamp", "args": {"on": true}, "effect": "change"}}
+{"approval": {"id": "a1", "granted": true}}
+{"proof": {"id": "a1", "ok": true, "result": {"on": true}, "at": "2026-01-01T12:00:00Z"}}
+```
+
+`demo.set_lamp` is fictitious. No integration with any other product is
+planned or promised here.
 
 ## Interaction and privacy
 
@@ -189,15 +262,15 @@ The model service controls its own retention.
   to model** before recording. Auto-send also applies at the 15-second
   cutoff. The checkbox changes only the current session.
 - **Test voice** speaks a fixed sentence in the selected language without
-  using the microphone or model. **Voice replies** reads at most the first
-  sentence (up to 160 characters) of a reply or the offline echo. The
-  conversation keeps the full displayed text.
+  using the microphone or model. **Voice replies** reads a reply sentence
+  by sentence, in segments of up to 160 characters.
 - Microphone audio travels through pipes to local ffmpeg and Whisper.
   Synthesis uses a temporary local AIFF file cleaned up after the request.
   **Stop** cancels browser work. A running server job may finish within its
   timeout. **Clear** removes the visible messages and draft.
 - Requests are limited to 600 text characters, 8 KiB JSON or 2,000,000 bytes
-  of recorded audio. Ten connection slots share one job slot. Socket inactivity
+  of recorded audio. Ten connection slots share one generation or recognition
+  slot and one synthesis slot. Socket inactivity
   is limited to 6 seconds and connection lifetime to 34 seconds.
 
 ## Checks
@@ -214,11 +287,25 @@ Microphone permission is denied throughout this smoke test.
 "dist/Local Avatar Companion.app/Contents/MacOS/LocalAvatar" --smoke-test
 ```
 
+For a non-disruptive text and streaming integration check, run
+`python3 -IB macos/test_webkit.py` from a source-only checkout on a Mac
+with Xcode / Swift 6 and an active desktop session. It compiles a detached
+WKWebView harness with nonpersistent storage and denied media permissions
+(no window or activation) and runs the actual page and server against a
+synthetic model on an ephemeral loopback port. It checks a delta arriving
+before completion, truncated/interrupt/empty notices, completed-turn
+context and Clear. No profile, live model, microphone, audio playback or
+3D assets are used. It is not a substitute for the native app launch
+smoke test or the real speech tests.
+
 With Node.js 22+ on PATH, run `./start.sh --self-test` from a source-only
 checkout. This exercises in-memory HTTP, mock model and media requests,
 profile and runtime validation, synthetic PCM levels, bootstrap fixtures and
 the application in a simulated DOM. The UI checks cover offline echo,
-manual model submission and a French profile with auto-send enabled.
+manual model submission, a French profile with auto-send enabled,
+streamed replies and sentence-by-sentence voice, cancellation, failure
+notices and interrupted microphone events. Server stream tests use in-memory
+HTTP fixtures. The default verification runs all named UI scenarios.
 It opens no listening socket and needs no assets. Node may warn about
 experimental VM modules.
 

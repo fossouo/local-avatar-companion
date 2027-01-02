@@ -1,4 +1,4 @@
-"""Local Avatar Companion. Local UI, one bounded inference at a time, no conversation store."""
+"""Local Avatar Companion. Local UI, one bounded generation and one synthesis at a time, no conversation store."""
 import argparse
 import contextlib
 import http.client
@@ -48,7 +48,12 @@ for name in ('three.module.js', 'three.core.js'):
 POLICY = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
           "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 BUSY = threading.Lock()
+# Speech synthesis has its own single slot, so a streamed reply can be voiced sentence by
+# sentence while it is still generating: at most one generation or recognition, plus one synthesis.
+VOICE = threading.Lock()
 TOKEN = secrets.token_hex(32)
+# Bounds of a streamed reply and of the session context a page may send back.
+LINE_LIMIT, STREAM_LIMIT, REPLY_LIMIT, STREAM_SECONDS, HISTORY_LIMIT = 8192, 262144, 1200, 26, 6
 
 
 class Problem(Exception):
@@ -238,6 +243,139 @@ def chat(text, lang, runtime=None):
         conn.close()
 
 
+def clean_history(value):
+    # Session context lives in the page's memory only and is never stored here. Accept nothing
+    # but completed user/assistant turns, in order, with fixed roles and bounded sizes.
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > HISTORY_LIMIT or len(value) % 2:
+        raise Problem(400, 'Invalid history.')
+    turns = []
+    for index, item in enumerate(value):
+        role = ('user', 'assistant')[index % 2]
+        if not isinstance(item, dict) or item.keys() != {'role', 'content'} or item['role'] != role:
+            raise Problem(400, 'Invalid history.')
+        content = item['content']
+        if (not isinstance(content, str) or not content.strip()
+                or len(content) > (600 if role == 'user' else REPLY_LIMIT)):
+            raise Problem(400, 'Invalid history.')
+        content.encode('utf-8')
+        turns.append(dict(role=role, content=content.strip()))
+    return turns
+
+
+def sse_events(res):
+    """Yield ('delta', text) items, then one ('done', why), from an OpenAI-style SSE body.
+
+    why is 'stop', 'length' or 'other': fixed words, never the model's own. Bounded line and
+    total size. Anything malformed, or a body that ends before the model reported a finish,
+    raises ValueError: an incomplete reply is never presented as complete.
+    """
+    total, finished, why = 0, False, None
+    while True:
+        line = res.readline(LINE_LIMIT + 1)
+        total += len(line)
+        if len(line) > LINE_LIMIT or total > STREAM_LIMIT:
+            raise ValueError
+        if not line:
+            if not finished:
+                raise ValueError
+            break
+        line = line.strip()
+        if not line.startswith(b'data:'):
+            continue  # Blank separators, comments and other SSE fields carry no reply text.
+        payload = line[5:].strip()
+        if payload == b'[DONE]':
+            if not finished:
+                raise ValueError
+            break
+        choices = json.loads(payload.decode('utf-8'))['choices']
+        if not isinstance(choices, list):
+            raise ValueError
+        if not choices:
+            continue
+        choice = choices[0]
+        text = (choice.get('delta') or {}).get('content')
+        if text is not None and not isinstance(text, str):
+            raise ValueError
+        if text and not finished:
+            yield 'delta', text
+        reason = choice.get('finish_reason')
+        if reason is not None:
+            if not isinstance(reason, str):
+                raise ValueError
+            # The first finish the model reports is the one that ended the text.
+            finished, why = True, why or (reason if reason in ('stop', 'length') else 'other')
+    yield 'done', why
+
+
+def chat_stream(text, lang, history=(), runtime=None):
+    """Incremental reply: ('delta', text) items then ('done', why). Raises Problem.
+
+    why is 'stop' for a finished reply, 'length' for the model's length limit, 'limit' for
+    this server's reply limit and 'other' for any other early end. No silent fallback: a
+    failure before any text is 'unavailable', a reply with no visible text is 'no text', and
+    a failure after some text is 'interrupted'.
+    """
+    config = backend(runtime)
+    if not config:
+        for word in re.findall(r'\S+\s*', chat(text, lang)):
+            yield 'delta', word
+        yield 'done', 'stop'
+        return
+    u, model, label = config
+    headers = {'Content-Type': 'application/json', 'Accept': 'text/event-stream'}
+    key = os.getenv('AVATAR_LLM_KEY')
+    if key:
+        if not re.fullmatch(r'[!-~]{1,2048}', key):
+            raise Problem(503, 'Invalid local model configuration.')
+        headers['Authorization'] = 'Bearer ' + key
+    body = json.dumps(dict(model=model, stream=True, max_tokens=140, messages=[
+        dict(role='system', content='You are a local assistant without tools. You only see the last few '
+             'turns of this session. Reply briefly in '+lang+'.'),
+        *history, dict(role='user', content=text)]))
+    cls = http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection
+    conn = cls(u.hostname, u.port, timeout=10)
+    sent, blank = 0, ''
+    empty = Problem(502, label+' model returned no text. No fallback sent.')
+    try:
+        conn.connect()
+        with deadline(conn.sock, STREAM_SECONDS):
+            conn.request('POST', '/v1/chat/completions', body, headers)
+            with conn.getresponse() as res:
+                if res.status != 200:
+                    raise ValueError
+                for kind, value in sse_events(res):
+                    if kind == 'done':
+                        if not sent:
+                            raise empty
+                        yield 'done', value
+                        return
+                    if not sent:
+                        # Nothing reaches the page until there is visible text, so a blank
+                        # reply is refused whole instead of being shown as a finished turn.
+                        value = blank + value
+                        if not value.strip():
+                            blank = value
+                            if len(blank) > REPLY_LIMIT:
+                                raise empty
+                            continue
+                    room = REPLY_LIMIT - sent
+                    if value[:room]:
+                        sent += len(value[:room])
+                        yield 'delta', value[:room]
+                    if len(value) > room:
+                        yield 'done', 'limit'  # Cut at the reply limit: say so, read no further.
+                        return
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError,
+            http.client.HTTPException):
+        if sent:
+            raise Problem(502, label+' model stream interrupted. Reply incomplete.') from None
+        raise Problem(502, label+' model unavailable. No fallback sent.') from None
+    finally:
+        conn.close()
+
+
 def stt_ready(whisper=WHISPER, model=MODEL):
     return bool(FFMPEG and whisper.is_file() and os.access(whisper, os.X_OK) and model.is_file())
 
@@ -332,19 +470,54 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send_data(self, code, body, mime='application/json'):
+    def send_head(self, code, mime, length=None):
         self.send_response(code)
-        for k, v in {
-            'Content-Type': mime, 'Content-Length': str(len(body)), 'Cache-Control': 'no-store',
+        fields = {
+            'Content-Type': mime, 'Cache-Control': 'no-store',
             'Content-Security-Policy': POLICY, 'X-Content-Type-Options': 'nosniff',
             'Cross-Origin-Resource-Policy': 'same-origin', 'Referrer-Policy': 'no-referrer',
             'Permissions-Policy': 'camera=(), microphone=(self), geolocation=()',
             'Connection': 'close'
-        }.items():
+        }
+        if length is not None:
+            fields['Content-Length'] = str(length)
+        for k, v in fields.items():
             self.send_header(k, v)
         self.end_headers()
+
+    def send_data(self, code, body, mime='application/json'):
+        self.send_head(code, mime, len(body))
         if self.command != 'HEAD':
             self.wfile.write(body)
+
+    def send_stream(self, events):
+        # One JSON object per line, ended by {"done":...} or {"error":...}; the connection
+        # close ends the body. A failure before the first line is still a plain error status.
+        started = False
+
+        def line(**values):
+            self.wfile.write(json.dumps(values).encode() + b'\n')
+            self.wfile.flush()
+        try:
+            for kind, value in events:
+                if not started:
+                    self.send_head(200, 'application/x-ndjson')
+                    started = True
+                if kind == 'delta':
+                    line(delta=value)
+                elif value == 'stop':
+                    line(done=True, truncated=False)
+                else:
+                    line(done=True, truncated=True, reason=value)
+        except Problem as e:
+            if not started:
+                raise
+            with contextlib.suppress(OSError):
+                line(error=e.message, incomplete=True)
+        except OSError:
+            pass  # The page pressed Stop or went away: stop generating and send nothing more.
+        finally:
+            events.close()
 
     def reply(self, status=200, **values):
         self.send_data(status, json.dumps(values).encode())
@@ -412,7 +585,7 @@ class Handler(BaseHTTPRequestHandler):
             data = self.rfile.read(size)
             if len(data) != size:
                 raise ValueError
-            with job():
+            with job(VOICE if self.path == '/tts' else BUSY):
                 if speech:
                     self.reply(text=transcribe(data, AUDIO_TYPES[mime], lang, *self.server.speech))
                 else:
@@ -422,6 +595,11 @@ class Handler(BaseHTTPRequestHandler):
                     text = clean(doc.get('text'))
                     if self.path == '/tts':
                         self.send_data(200, synthesize(text, lang, self.server.profile['voices'][lang]), 'audio/wav')
+                    elif doc.get('stream') is True:
+                        if doc.keys() - {'text', 'stream', 'history'}:
+                            raise ValueError
+                        self.send_stream(chat_stream(text, lang, clean_history(doc.get('history')),
+                                                     self.server.runtime_model))
                     else:
                         self.reply(text=chat(text, lang, self.server.runtime_model))
         except Problem as e:
@@ -431,13 +609,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def job():
-    if not BUSY.acquire(False):
+def job(slot=BUSY):
+    if not slot.acquire(False):
         raise Problem(429, 'Local engine busy. Try again shortly.')
     try:
         yield
     finally:
-        BUSY.release()
+        slot.release()
 
 
 class LocalServer(ThreadingHTTPServer):
