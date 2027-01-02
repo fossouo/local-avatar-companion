@@ -1,7 +1,7 @@
 const el = id => document.getElementById(id);
 const input=el('input'), talk=el('talk'), stop=el('stop'), voice=el('voice'), lang=el('lang');
 const thread=el('thread'), notice=el('notice');
-const autoSend=el('autoSend'), testVoice=el('testVoice'), micLevel=el('micLevel');
+const autoSend=el('autoSend'), testVoice=el('testVoice'), micLevel=el('micLevel'), projectContext=el('projectContext');
 let config, state='Starting', job, draw, portraitFailed=false, review=false, failed=false;
 const t=(en,fr)=>lang.value==='fr'?fr:en;
 const modelMode=()=>['Loopback','Private LAN'].includes(config?.mode);
@@ -14,7 +14,9 @@ const french={
   'Audio too quiet. Move closer and try again.':'Son trop faible. Rapprochez-vous du micro et réessayez.',
   'Could not recognize speech. Try again or type.':'Parole non reconnue. Réessayez ou écrivez.',
   'Voice unavailable. Text is still available.':'Voix indisponible. Le texte reste disponible.',
-  'Local engine busy. Try again shortly.':'Moteur local occupé. Réessayez dans un instant.'
+  'Local engine busy. Try again shortly.':'Moteur local occupé. Réessayez dans un instant.',
+  'Project context unavailable or invalid. Nothing was sent.':'Contexte projet indisponible ou invalide. Rien n’a été envoyé.',
+  'No matching project context. Nothing was sent.':'Aucun contexte projet correspondant. Rien n’a été envoyé.'
 };
 const translated=value=>t(value,french[value]??value);
 // The notice keeps how to render its reason, so a language switch can re-render it.
@@ -30,6 +32,8 @@ function labels() {
   el('languageLabel').textContent=t('Language','Langue');
   el('voiceLabel').textContent=t('Voice replies','Réponses vocales');
   el('autoLabel').textContent=t('Auto-send transcript to model','Envoyer automatiquement la transcription au modèle');
+  el('projectLabel').textContent=t('Use matching local project cards for this typed message (sent to the configured model, not remembered)',
+    'Utiliser les fiches projet locales correspondantes pour ce message écrit (envoyées au modèle configuré, non mémorisées)');
   testVoice.textContent=t('Test voice','Tester la voix');
   el('stopLabel').textContent=t('Stop','Arrêter');
   el('privacy').textContent=t('Local Avatar Companion · No tools · Session memory only, nothing stored',
@@ -61,6 +65,7 @@ function show(next) {
   stop.disabled=!job;
   voice.disabled=!idle && !voice.checked;
   autoSend.disabled=!idle || !modelMode() || !config.stt || !supported;
+  projectContext.disabled=!idle || !modelMode() || config?.projectContextAvailable!==true;
   testVoice.disabled=!idle;
   micLevel.hidden=!live;
   if(!live) micLevel.value=0;
@@ -155,6 +160,7 @@ function finish(task=job,why=null) {
 }
 function begin(next) {
   explain(null);
+  projectContext.checked=false;
   job={abort:new AbortController(), chunks:[], queue:[], unsaid:''};
   if (voice.checked || next==='Permission requested' || next==='Preparing voice') {
     try {
@@ -210,7 +216,7 @@ async function converse(task,text,onDelta) {
   try {
     const response=await fetch('/chat',{method:'POST',signal:task.abort.signal,
       headers:{'X-Avatar-Token':config.token,'X-Language':lang.value,'Content-Type':'application/json'},
-      body:JSON.stringify({text,stream:true,history:turns})});
+      body:JSON.stringify(task.projectContext?{text,stream:true,history:[],projectContext:true}:{text,stream:true,history:turns})});
     if(!response.ok) {
       const error=(await response.json()).error;
       throw new LocalError(error,french[error]??'Requête locale impossible. Vérifiez les réglages et réessayez.');
@@ -254,7 +260,8 @@ const endings={
 };
 // What the task is doing right now, for the state label and the portrait.
 const mood=task=>task.playing?'Speaking':task.streaming?'Replying':'Preparing voice';
-async function respond(task,text) {
+async function respond(task,text,useProjectContext=false) {
+  task.projectContext=useProjectContext;
   message(text,true);
   show('Thinking');
   task.reply='';
@@ -274,7 +281,10 @@ async function respond(task,text) {
   task.streaming=false;
   task.settled=true;
   // Only a reply the model finished by itself is a completed turn.
-  if(result.why==='stop') remember(text,task.reply);
+  if(result.why==='stop') {
+    if(task.projectContext) flag(task.bubble,'Project context requested · Not remembered','Contexte projet demandé · Non mémorisé');
+    else remember(text,task.reply);
+  }
   else {
     const [en,fr,note,remarque]=endings[result.why];
     flag(task.bubble,en,fr);
@@ -458,6 +468,7 @@ talk.addEventListener('click',async event=>{
 // It sends nothing and starts nothing.
 function forget() {
   finish(); input.value='';
+  projectContext.checked=false;
   turns=[];
   if(failed) return unavailable();
   explain(null);
@@ -500,9 +511,10 @@ input.form.onsubmit=e=>{
   e.preventDefault();
   if(job || el('send').disabled) return;
   const text=input.value.trim();
+  const useProjectContext=!projectContext.disabled && projectContext.checked===true;
   input.value='';
   const task=begin('Thinking');
-  respond(task,text).catch(e=>fail(task,e));
+  respond(task,text,useProjectContext).catch(e=>fail(task,e));
 };
 document.addEventListener('keydown',e=>{if(e.key==='Escape') finish();});
 function unavailable() {
@@ -529,6 +541,8 @@ async function init() {
     }
     lang.value=profile.defaultLanguage==='fr'?'fr':'en';
     el('autoOption').hidden=!modelMode();
+    el('projectOption').hidden=!modelMode() || config.projectContextAvailable!==true;
+    projectContext.checked=false;
     autoSend.checked=modelMode() && profile.preferredAutoSend===true;
     labels();
     if(config.mode==='Configuration error') throw Error();
