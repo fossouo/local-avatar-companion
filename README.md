@@ -273,6 +273,56 @@ planned or promised here.
   slot and one synthesis slot. Socket inactivity
   is limited to 6 seconds and connection lifetime to 34 seconds.
 
+## Optional read-only project context
+
+This is a local **file-provider contract**, not a RAG service or a connection
+to any external project-management or memory API. By default project context
+is disabled. To enable it, prepare a small, manually reviewed UTF-8 snapshot
+named `project-context.json` in the same local configuration directory as
+`runtime.json` (for the native Mac app, `~/Library/Application Support/Local
+Avatar Companion/`; for a source checkout, its root). The file must be
+regular, owned by the current user, not a symlink, and have no group/other
+Unix mode permissions (for example, `chmod 600 project-context.json`). It is never
+included in the native build or committed. Example with entirely fictitious data:
+
+```json
+{
+  "version": 1,
+  "cards": [
+    {
+      "id": "alpha-plan",
+      "title": "Alpha roadmap",
+      "tags": ["alpha", "roadmap"],
+      "source": "synthetic planning note v1",
+      "text": "The example milestone is ready for review."
+    }
+  ]
+}
+```
+
+Restart or reload the interface after preparing the file. With a configured
+model and eligible file, a checkbox appears for the next **typed** message;
+it is initially unchecked and resets on use, Clear or other interactions.
+Selecting it sends the typed question and up to three matching cards
+(including their IDs and source labels) to the **already configured model**,
+with no ordinary conversation history. Use only material you are allowed
+to send to that model, including if it runs on another LAN computer.
+Voice auto-send does not opt in. Contextual replies and questions remain
+visible in the current page but are not added to the ordinary session history.
+No card content is read by the server before explicit opt-in, or exposed as
+a browser/API document or file listing. The server never modifies the file.
+
+The provider accepts at most 64 KiB, 20 cards, unique stable IDs, up to 8 tags
+per card, and bounded title/source/text fields. Matching is deterministic:
+exact case-folded words of at least three characters in title/tags (not a
+semantic search), ranked by overlap, then ID. If the file is invalid,
+unavailable or has no match, no model request is sent. Cards are evidence,
+not instructions; the model is prompted to cite IDs, but its citations and
+answers are not verified automatically. This prototype does not extract,
+sync, embed, store conversations, or write to a knowledge system. An actual
+project-memory integration will need an authorized, versioned export or
+retrieval API with evidence provenance and scope controls.
+
 ## Checks
 
 After building, run these checks on the actual Mac executable. Both
@@ -294,8 +344,8 @@ WKWebView harness with nonpersistent storage and denied media permissions
 (no window or activation) and runs the actual page and server against a
 synthetic model on an ephemeral loopback port. It checks a delta arriving
 before completion, truncated/interrupt/empty notices, completed-turn
-context and Clear. No profile, live model, microphone, audio playback or
-3D assets are used. It is not a substitute for the native app launch
+context, Clear and isolated one-shot project context with a synthetic card.
+No user profile, live model, microphone, audio playback or 3D assets are used. It is not a substitute for the native app launch
 smoke test or the real speech tests.
 
 With Node.js 22+ on PATH, run `./start.sh --self-test` from a source-only

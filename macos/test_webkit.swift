@@ -68,6 +68,22 @@ final class Harness: NSObject, WKNavigationDelegate, WKUIDelegate {
         send('reset');
         await waitFor(ready,'reset ready');
         check(last().querySelector('p')?.textContent==='Reset','reset output');
+        check(!el('projectOption').hidden && getComputedStyle(el('projectOption')).display!=='none' && !el('projectContext').checked,'project context visible but not selected');
+        send('normal before');
+        await waitFor(ready,'normal before ready');
+        el('projectContext').checked=true;
+        send('Alpha roadmap');
+        await waitFor(ready,'context ready');
+        check(last().querySelector('p')?.textContent==='Context','context text');
+        check(last().querySelector('small')?.textContent.includes('Not remembered'),'context label');
+        check(!el('projectContext').checked,'one-shot selection reset');
+        el('projectContext').checked=true;
+        send('unmatched');
+        await waitFor(ready,'no match ready');
+        check(el('notice').textContent.includes('Nothing was sent'),'no match notice');
+        send('normal after');
+        await waitFor(ready,'normal after ready');
+        check(last().querySelector('p')?.textContent==='After','normal after project');
         check(el('micState').textContent==='Mic off','microphone off');
         return true;
         """, arguments: [:], in: nil, in: .page) { result in
@@ -89,5 +105,5 @@ guard CommandLine.arguments.count == 2,
       let port = UInt16(CommandLine.arguments[1]), port != 0 else { exit(2) }
 let h = Harness(port: port)
 h.web.load(URLRequest(url:h.url))
-DispatchQueue.main.asyncAfter(deadline: .now()+30) { print("WebKit fixture timeout"); exit(1) }
+DispatchQueue.main.asyncAfter(deadline: .now()+35) { print("WebKit fixture timeout"); exit(1) }
 app.run()

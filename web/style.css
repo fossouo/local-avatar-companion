@@ -52,7 +52,7 @@ textarea::placeholder{color:#9797ad}
 .tools{flex-wrap:wrap;margin:12px 0}
 #testVoice{font-size:13px;padding:7px 10px}
 #autoOption{width:100%}
-#autoOption[hidden]{display:none}
+#autoOption[hidden],#projectOption[hidden]{display:none}
 #micLevel{flex:1 0 64px;min-width:0;max-width:130px;height:20px}
 select{font-size:13px;padding:6px 9px;font-weight:500;border-radius:9px}
 .read{cursor:pointer;gap:7px}

@@ -4,6 +4,8 @@ import subprocess
 import threading
 import time
 import select
+import re
+import shutil
 import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +13,8 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 requests = []
+CARD = {'id': 'alpha-plan', 'title': 'Alpha plan', 'tags': ['alpha', 'roadmap'],
+        'source': 'fixture v1', 'text': 'Synthetic milestone.'}
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *_): pass
     def do_POST(self):
@@ -21,6 +25,9 @@ class Fixture(BaseHTTPRequestHandler):
         messages = payload['messages']
         requests.append(messages)
         prompt = messages[-1]['content']
+        if prompt.startswith('{'):
+            assert json.loads(prompt) == {'question': 'Alpha roadmap', 'reference_cards': [CARD]}
+            prompt = 'contextual'
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.send_header('Connection', 'close')
@@ -45,47 +52,64 @@ class Fixture(BaseHTTPRequestHandler):
         elif prompt == 'reset':
             event('Reset')
             event(reason='stop')
+        elif prompt in ('normal before', 'contextual', 'normal after'):
+            event({'normal before':'Before', 'contextual':'Context', 'normal after':'After'}[prompt])
+            event(reason='stop')
         else:
             raise AssertionError('unexpected fixture prompt')
         self.wfile.write(b'data: [DONE]\n\n')
         self.wfile.flush()
 
 def run(binary):
-    with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as fixture:
-        threading.Thread(target=fixture.serve_forever, daemon=True).start()
-        env = {'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8',
-               'AVATAR_LLM_BASE_URL': f'http://127.0.0.1:{fixture.server_port}',
-               'AVATAR_LLM_MODEL': 'fixture'}
-        # --no-profile guarantees no user profile, speech path or model settings are read.
-        with subprocess.Popen([sys.executable, '-IB', str(root/'server.py'), '--native', '--no-profile'],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              env=env, text=True, cwd=root) as app:
-            try:
-                if not select.select([app.stdout], [], [], 10)[0]:
-                    raise RuntimeError('Local test server startup timeout')
-                port = int(app.stdout.readline())
-                subprocess.run([binary, str(port)], timeout=35, check=True,
-                               env={'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8'}, cwd=root)
-                assert [x[-1]['content'] for x in requests] == [
-                    'complete', 'truncated', 'interrupted', 'empty', 'reset']
-                for row in requests[1:4]:
-                    assert row[1:-1] == [
-                        {'role': 'user', 'content': 'complete'},
-                        {'role': 'assistant', 'content': 'First second'}], 'incomplete context retained'
-                assert requests[-1][1:-1] == [], 'context survived clear'
-                print('PASS: 5 loopback-only model requests, completed-only context, clear reset, no microphone or voice.')
-            finally:
-                app.stdin.close()
+    # Stage only tracked runtime source and a synthetic card file; no user configuration,
+    # installed app, local model assets or repository-private files are read.
+    with tempfile.TemporaryDirectory(prefix='avatar-context-fixture-') as staged:
+        source = Path(staged)
+        (source/'web').mkdir()
+        for name in ('server.py', 'web/index.html', 'web/app.js', 'web/style.css', 'web/avatar.js'):
+            shutil.copyfile(root/name, source/name)
+        card_path = source/'project-context.json'
+        card_path.write_text(json.dumps({'version': 1, 'cards': [CARD]}), encoding='utf-8')
+        card_path.chmod(0o600)
+        with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as fixture:
+            threading.Thread(target=fixture.serve_forever, daemon=True).start()
+            env = {'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8',
+                   'AVATAR_LLM_BASE_URL': f'http://127.0.0.1:{fixture.server_port}',
+                   'AVATAR_LLM_MODEL': 'fixture'}
+            with subprocess.Popen([sys.executable, '-IBu', str(source/'server.py'), '--port', '0'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env=env, text=True, cwd=source) as app:
                 try:
-                    app.wait(timeout=10)
-                except subprocess.TimeoutExpired:
+                    if not select.select([app.stdout], [], [], 10)[0]:
+                        raise RuntimeError('Local test server startup timeout')
+                    match = re.search(r'http://127\.0\.0\.1:(\d+)/', app.stdout.readline())
+                    if not match:
+                        raise RuntimeError('Expected an ephemeral loopback port')
+                    subprocess.run([binary, match.group(1)], timeout=40, check=True,
+                                   env={'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8'}, cwd=source)
+                    prompts = [x[-1]['content'] for x in requests]
+                    assert prompts[:6] == ['complete', 'truncated', 'interrupted', 'empty', 'reset', 'normal before']
+                    assert json.loads(prompts[6]) == {'question': 'Alpha roadmap', 'reference_cards': [CARD]}
+                    assert prompts[7:] == ['normal after'], 'unmatched context must not reach model'
+                    for row in requests[1:4]:
+                        assert row[1:-1] == [
+                            {'role': 'user', 'content': 'complete'},
+                            {'role': 'assistant', 'content': 'First second'}], 'incomplete context retained'
+                    assert requests[4][1:-1] == [], 'context survived clear'
+                    assert requests[6][1:-1] == [], 'ordinary context leaked into project message'
+                    assert requests[7][1:-1] == [
+                        {'role': 'user', 'content': 'reset'}, {'role': 'assistant', 'content': 'Reset'},
+                        {'role': 'user', 'content': 'normal before'}, {'role': 'assistant', 'content': 'Before'}], 'project evidence leaked into normal history'
+                    print('PASS: 8 loopback-only model requests, streaming and notices, isolated opt-in project context, no microphone or voice.')
+                finally:
+                    app.stdin.close()
                     app.terminate()
                     try:
-                        app.wait(timeout=2)
+                        app.wait(timeout=10)
                     except subprocess.TimeoutExpired:
                         app.kill()
                         app.wait()
-                fixture.shutdown()
+                    fixture.shutdown()
 
 
 if __name__ == '__main__':

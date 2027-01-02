@@ -30,7 +30,7 @@ def run():
     os.environ.clear()
     os.environ['PATH'] = path
     restrict_tests(args.full)
-    suites = ['test_bootstrap', 'test_local.Offline', 'test_local.Streaming']
+    suites = ['test_bootstrap', 'test_local.Offline', 'test_local.Streaming', 'test_local.ProjectContext']
     if args.full:
         suites.append('test_local.Assets')
     tests = unittest.defaultTestLoader.loadTestsFromNames(suites)
@@ -51,7 +51,7 @@ def run():
         ("--model-fixture", "--manual-transcript"), ("--body-timeout",),
         ("--model-fixture", "--enter-repeat"), ("--late-grant",),
         ("--recorder-ended",), ("--no-onstop",), ("--status-503",),
-        ("--busy-hint",), ("--inactive-end",), ("--stream",), ("--stream-voice",),
+        ("--busy-hint",), ("--inactive-end",), ("--stream",), ("--stream-voice",), ("--project-context",),
     ]
     outcomes = [subprocess.run([*cmd, *scenario], timeout=20).returncode
                 for scenario in scenarios]

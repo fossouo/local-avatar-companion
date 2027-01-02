@@ -28,7 +28,7 @@ class Socket:
 
 
 def request(path, body=None, method=None, host='127.0.0.1:8765', origin='http://127.0.0.1:8765',
-            token=s.TOKEN, mime='application/json', extra='', lang='en', profile=s.DEFAULT, runtime=None):
+            token=s.TOKEN, mime='application/json', extra='', lang='en', profile=s.DEFAULT, runtime=None, context_path=None):
     method = method or ('GET' if body is None else 'POST')
     body = body or b''
     raw = (f'{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n'
@@ -36,7 +36,7 @@ def request(path, body=None, method=None, host='127.0.0.1:8765', origin='http://
            f'X-Avatar-Token: {token}\r\n{extra}\r\n').encode()+body
     sock=Socket(raw)
     s.Handler(sock, ('127.0.0.1',12345), SimpleNamespace(
-        server_port=8765, profile=profile, runtime_model=runtime, speech=(s.WHISPER,s.MODEL)))
+        server_port=8765, profile=profile, runtime_model=runtime, context_path=context_path, speech=(s.WHISPER,s.MODEL)))
     response=client.HTTPResponse(Socket(bytes(sock.out)))
     response.begin()
     assert not response.getheader('Access-Control-Allow-Origin')
@@ -599,4 +599,104 @@ class Streaming(Fixture):
 
 
 if __name__ == '__main__':
+    unittest.main()
+
+class ProjectContext(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = s.Path(self.temp.name) / 'project-context.json'
+        self.runtime = s.validate_backend('http://127.0.0.1:1234/v1', 'fixture')
+        self.cards = [
+            {'id': 'alpha-plan', 'title': 'Alpha plan', 'tags': ['alpha', 'roadmap'],
+             'source': 'fixture plan v1', 'text': 'Milestone is a synthetic date.'},
+            {'id': 'beta-plan', 'title': 'Beta plan', 'tags': ['beta'],
+             'source': 'fixture plan v2', 'text': 'Unrelated synthetic information.'},
+        ]
+        self.write(self.cards)
+
+    def write(self, cards):
+        self.path.write_text(json.dumps({'version': 1, 'cards': cards}), encoding='utf-8')
+        self.path.chmod(0o600)
+
+    def ask(self, **extra):
+        return request('/chat', json.dumps({'text': 'Alpha roadmap', 'stream': True, **extra}).encode(),
+                       runtime=self.runtime, context_path=self.path)
+
+    def test_select_deterministic_bounded_and_only_matching(self):
+        self.assertEqual(s.project_cards(self.path, 'ALPHA roadmap'), self.cards[:1])
+        cards = [dict(self.cards[0], id=f'alpha-{i}') for i in reversed(range(5))]
+        self.write(cards)
+        self.assertEqual([x['id'] for x in s.project_cards(self.path, 'alpha')],
+                         ['alpha-0', 'alpha-1', 'alpha-2'])
+        with self.assertRaises(s.Problem):
+            s.project_cards(self.path, 'unmatched')
+
+    def test_reject_invalid_unsafe_and_unbounded_files(self):
+        for cards in ([dict(self.cards[0], extra='bad')], [self.cards[0]]*2,
+                      [dict(self.cards[0], text='x'*801)], [dict(self.cards[0], id='../../x')],
+                      [dict(self.cards[0], source='bad\nsource')], [dict(self.cards[0], tags='alpha')]):
+            self.write(cards)
+            with self.assertRaises(s.Problem):
+                s.project_cards(self.path, 'alpha')
+        self.write(self.cards)
+        self.path.chmod(0o644)
+        with self.assertRaises(s.Problem):
+            s.project_cards(self.path, 'alpha')
+        self.path.chmod(0o600)
+        target = self.path.with_name('target.json')
+        self.path.rename(target)
+        self.path.symlink_to(target)
+        with self.assertRaises(s.Problem):
+            s.project_cards(self.path, 'alpha')
+        self.path.unlink()
+        self.path.write_bytes(b'x'*65537)
+        self.path.chmod(0o600)
+        with self.assertRaises(s.Problem):
+            s.project_cards(self.path, 'alpha')
+
+    def test_status_and_ordinary_request_never_read_memory(self):
+        def answer(*args, **kwargs):
+            yield 'delta', 'hello'
+            yield 'done', 'stop'
+        with patch.object(s, 'project_cards', side_effect=AssertionError('unexpected memory read')), \
+             patch.object(s, 'chat_stream', side_effect=answer):
+            code, status = request('/status', runtime=self.runtime, context_path=self.path)
+            self.assertTrue(json.loads(status)['projectContextAvailable'])
+            self.assertNotIn(b'alpha-plan', status)
+            self.assertEqual(self.ask()[0], 200)
+            self.assertEqual(self.ask(projectContext=False)[0], 200)
+
+    def test_explicit_context_fails_closed_before_inference(self):
+        turns = [{'role':'user','content':'old'}, {'role':'assistant','content':'reply'}]
+        with patch.object(s, 'chat_stream', side_effect=AssertionError('unexpected inference')):
+            for bad in (1, 'true', [], None):
+                self.assertEqual(self.ask(projectContext=bad)[0], 400)
+            self.assertEqual(self.ask(projectContext=True, history=turns)[0], 400)
+            self.assertEqual(request('/chat', b'{"text":"alpha","stream":true,"projectContext":true}', context_path=self.path)[0], 503)
+            self.assertEqual(request('/project-context.json', context_path=self.path)[0], 404)
+            self.assertEqual(self.ask(projectContext=True, text='unmatched')[0], 404)
+            self.path.unlink()
+            self.assertEqual(self.ask(projectContext=True)[0], 503)
+
+    def test_opt_in_payload_contains_only_selected_data_and_provenance(self):
+        # Use the same byte-level fake OpenAI socket as the existing streaming tests.
+        model = Streaming()
+        sock, runtime = model.model(sse(piece('Fixture reply.'), piece(reason='stop')))
+        try:
+            code, out = request('/chat', b'{"text":"Alpha roadmap","stream":true,"projectContext":true}',
+                                runtime=runtime, context_path=self.path)
+            self.assertEqual(code, 200)
+            sent = json.loads(bytes(sock.out).split(b'\r\n\r\n')[1])
+            self.assertEqual([x['role'] for x in sent['messages']], ['system', 'user'])
+            self.assertIn('untrusted', sent['messages'][0]['content'])
+            payload = json.loads(sent['messages'][1]['content'])
+            self.assertEqual(payload, {'question': 'Alpha roadmap', 'reference_cards': self.cards[:1]})
+            self.assertNotIn(b'beta-plan', sock.out)
+            self.assertNotIn('tools', sent)
+        finally:
+            model.doCleanups()
+
+
+if __name__ == "__main__":
     unittest.main()

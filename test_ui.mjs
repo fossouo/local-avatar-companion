@@ -28,7 +28,8 @@ dom.input.form=new Element();
 dom.head.clientWidth=490; dom.head.clientHeight=640;
 const window=new Element();
 window.devicePixelRatio=1;
-const modelMode=process.argv.includes('--model-fixture');
+const projectFixture=process.argv.includes('--project-context');
+const modelMode=process.argv.includes('--model-fixture') || projectFixture;
 const preferred=process.argv.includes('--preferred');
 const initFail=process.argv.includes('--init-fail'), configError=process.argv.includes('--config-error');
 const autoCancel=process.argv.includes('--auto-cancel');
@@ -112,7 +113,7 @@ const context=vm.createContext({
     if(path==='/head.bin') return {arrayBuffer:()=>Uint8Array.from(source('web/head.bin')).buffer};
     if(path==='/status' && initFail) throw Error('synthetic outage');
     if(path==='/status' && status503) return {ok:false,status:503,json:()=>({error:'Local engine busy. Try again shortly.'})};
-    if(path==='/status') return {ok:true,json:()=>({mode:configError?'Configuration error':preferred?'Private LAN':modelMode?'Loopback':'Offline demo',stt:true,token:'fake'})};
+    if(path==='/status') return {ok:true,json:()=>({mode:configError?'Configuration error':preferred?'Private LAN':modelMode?'Loopback':'Offline demo',stt:true,token:'fake',projectContextAvailable:projectFixture})};
     if(path==='/public-config' && slowStart) await new Promise(resolve=>{start=resolve;});
     if(path==='/public-config') return {ok:true,json:()=>({displayName:'Test Avatar',
       defaultLanguage:preferred?'fr':'en',preferredAutoSend:preferred,
@@ -128,7 +129,7 @@ const context=vm.createContext({
     if(path==='/chat') {
       const sent=JSON.parse(options.body);
       assert.equal(sent.stream,true);
-      assert.deepEqual(Object.keys(sent).sort(),['history','stream','text']);
+      assert.deepEqual(Object.keys(sent).sort(),sent.projectContext===true?['history','projectContext','stream','text']:['history','stream','text']);
       chats.push(sent);
       return {ok:true,body:replyBody(options.signal)};
     }
@@ -270,6 +271,31 @@ const say=text=>{dom.input.value=text;dom.input.oninput();dom.input.form.onsubmi
 const feed=chunk=>{feeder.push(chunk);return tick();};
 const last=()=>dom.thread.children.at(-1);
 const END='{"done":true,"truncated":false}\n';
+if(projectFixture) {
+  assert.equal(dom.projectOption.hidden,false);
+  assert.equal(dom.projectContext.checked,false);
+  assert.equal(dom.projectContext.disabled,false);
+  await say('normal');
+  assert.equal(chats[0].projectContext,undefined);
+  dom.projectContext.checked=true;
+  await say('alpha plan');
+  assert.equal(chats[1].projectContext,true);
+  assert.deepEqual(chats[1].history,[]);
+  assert.equal(dom.projectContext.checked,false);
+  assert.match(dom.thread.children.at(-1).children.at(-1).textContent,/Not remembered/);
+  await say('follow up');
+  assert.equal(chats[2].projectContext,undefined);
+  assert.deepEqual(chats[2].history.map(x=>x.content),['normal','<img onerror=alert()>']);
+  dom.projectContext.checked=true;
+  dom.clear.onclick();
+  assert.equal(dom.projectContext.checked,false);
+  await say('after clear');
+  assert.deepEqual(chats[3].history,[]);
+  assert.equal(chats[3].projectContext,undefined);
+  assert.equal(micCalls,0);
+  console.log(JSON.stringify({ui:'pass',scenario:'project-context',DOM:'mock',requests}));
+  process.exit(0);
+}
 if(streamText) {
   // The reply appears while it is generated, and only completed turns are remembered.
   script='manual';

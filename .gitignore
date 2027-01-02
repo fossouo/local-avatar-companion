@@ -29,6 +29,7 @@
 # Never add machine-local settings, downloads or generated output.
 /profile.json
 /runtime.json
+/project-context.json
 /PRIVATE-INTEGRATION*
 /dist/
 /PRIVATE-NATIVE*
